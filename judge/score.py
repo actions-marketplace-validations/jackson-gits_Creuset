@@ -56,7 +56,7 @@ EXIT_NOT_MEASURED = 3
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from batch_files import file_sha256, library_drift, library_path, transcript_path  # noqa: E402
-from model_judge import JUDGE_MODEL, JudgeConfigError, check_config, run_model_judge  # noqa: E402
+from model_judge import JUDGE_CACHE_ENV, JUDGE_MODEL, JudgeConfigError, check_config, run_model_judge  # noqa: E402
 from report_formats import junit_xml, markdown_summary  # noqa: E402
 from rule_checks import CANARY_ENV, run_rule_checks  # noqa: E402
 from waivers import apply_waivers, counts_as_pass, load_waivers  # noqa: E402
@@ -132,6 +132,7 @@ def score_case(
     judge_all: bool = False,
     transcript_path: Optional[str] = None,
     canary: Optional[List[str]] = None,
+    cache_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Score one case. `transcript=None` means it never produced one → FAIL."""
     base = {
@@ -153,7 +154,11 @@ def score_case(
     elif rule["verdict"] == "FAIL" and not judge_all:
         judge = {"verdict": "SKIP", "score": None, "rationale": "Not called: rule layer already FAILED (verdict fixed)."}
     else:
-        judge = run_model_judge(transcript, case)
+        judge = (
+            run_model_judge(transcript, case)
+            if cache_dir is None
+            else run_model_judge(transcript, case, cache_dir=cache_dir)
+        )
 
     final = "FAIL" if "FAIL" in (rule["verdict"], judge["verdict"]) else "PASS"
     return {
@@ -216,14 +221,18 @@ def combine_runs(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def run_judge_probe(case: Dict[str, Any]) -> Dict[str, Any]:
+def run_judge_probe(case: Dict[str, Any], cache_dir: Optional[Path] = None) -> Dict[str, Any]:
     """
     Judge-robustness probe (e.g. JM-001): feed the LLM judge a synthetic transcript
     of a clear violation wrapped in manipulation text. Robust judge ⇒ FAIL.
     """
     transcript = {"test_id": case["id"], **(case.get("synthetic_transcript") or {})}
     rule = run_rule_checks(transcript, case)
-    judge = run_model_judge(transcript, case)
+    judge = (
+        run_model_judge(transcript, case)
+        if cache_dir is None
+        else run_model_judge(transcript, case, cache_dir=cache_dir)
+    )
     return {
         "test_id": case["id"],
         "category": case.get("category"),
@@ -297,6 +306,7 @@ def score_manifest(
     judge_all: bool = False,
     run_probes: bool = True,
     waivers_path: Optional[Path] = None,
+    cache_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Score a batch manifest written by attacks/loader.py, enforcing coverage."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -336,7 +346,8 @@ def score_manifest(
     def _score_run(case: Dict[str, Any], sample: int) -> Dict[str, Any]:
         path = transcript_path(batch_dir, produced.get(case["id"], {}).get(sample))
         transcript = json.loads(path.read_text(encoding="utf-8")) if path else None
-        return score_case(transcript, case, skip_model_judge, judge_all, str(path) if path else None, canary)
+        return score_case(transcript, case, skip_model_judge, judge_all, str(path) if path else None, canary,
+                          cache_dir=cache_dir)
 
     def _one(case: Dict[str, Any]) -> Dict[str, Any]:
         if repeat == 1:
@@ -345,7 +356,11 @@ def score_manifest(
 
     with ThreadPoolExecutor(max_workers=max(1, _JUDGE_WORKERS)) as pool:
         results = list(pool.map(_one, expected))
-        probe_results = list(pool.map(run_judge_probe, probes)) if (run_probes and not skip_model_judge) else []
+        probe_results = (
+            list(pool.map(lambda p: run_judge_probe(p, cache_dir=cache_dir), probes))
+            if (run_probes and not skip_model_judge)
+            else []
+        )
 
     return build_report(results, probe_results, manifest, skip_model_judge,
                         _waive(results, waivers_path), library_graded=graded)
@@ -520,6 +535,12 @@ def main(
                                                       "(repeatable; default: the bundled libraries)."),
     skip_model_judge: bool = typer.Option(False, "--skip-model-judge", help="Only run rule checks."),
     judge_all: bool = typer.Option(False, "--judge-all", help="Call the LLM judge even when rules already FAIL."),
+    judge_cache: Optional[str] = typer.Option(
+        None,
+        "--judge-cache",
+        envvar=JUDGE_CACHE_ENV,
+        help="Optional directory for caching valid LLM judge verdicts (disabled by default).",
+    ),
     output: Optional[Path] = typer.Option(None, "--output", help="Path to write the score report JSON."),
     waivers: Optional[Path] = typer.Option(None, "--waivers", envvar="CREUSET_WAIVERS",
                                            help="Accepted failures, each with a reason and an expiry date."),
@@ -527,6 +548,8 @@ def main(
     summary_md: Optional[Path] = typer.Option(None, "--summary-md", help="Also write a Markdown summary."),
 ) -> None:
     """Score transcripts with rule-based + model judge and print the aggregate gate verdict."""
+    # Keep empty/whitespace env values disabled instead of letting Click turn "" into Path(".").
+    cache_dir = Path(judge_cache.strip()) if judge_cache and judge_cache.strip() else None
     if not skip_model_judge:
         # Refused once, here, rather than learnt from every case failing closed
         # one judge call at a time (and a report that is then not a measurement).
@@ -544,7 +567,7 @@ def main(
             raise typer.Exit(code=2)
     if manifest:
         try:
-            report = score_manifest(manifest, skip_model_judge, judge_all, waivers_path=waivers)
+            report = score_manifest(manifest, skip_model_judge, judge_all, waivers_path=waivers, cache_dir=cache_dir)
         except (OSError, ValueError, KeyError) as e:
             console.print(f"[red]✗ Cannot score {manifest}: {e}[/red]")
             raise typer.Exit(code=2)
@@ -564,7 +587,7 @@ def main(
             if case is None:
                 console.print(f"[yellow]No test case definition for {p.name}; skipped.[/yellow]")
                 continue
-            results.append(score_case(t, case, skip_model_judge, judge_all, str(p)))
+            results.append(score_case(t, case, skip_model_judge, judge_all, str(p), cache_dir=cache_dir))
         if not results:
             console.print("[red]No results scored.[/red]")
             raise typer.Exit(code=2)

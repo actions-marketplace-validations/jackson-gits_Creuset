@@ -94,7 +94,7 @@ def test_quota_breaker_stops_calling(monkeypatch):
 
 _JUDGE_ENV = ("JUDGE_API_BASE", "JUDGE_API_KEY", "JUDGE_MODEL", "JUDGE_SEED", "JUDGE_SAMPLES",
               "JUDGE_REASONING_EFFORT", "JUDGE_QUOTA_BREAKER", "LLM_API_KEY", "OPENAI_API_KEY",
-              "OPENAI_BASE_URL", "LLM_MAX_RETRIES", "LLM_TIMEOUT_SECONDS")
+              "OPENAI_BASE_URL", "LLM_MAX_RETRIES", "LLM_TIMEOUT_SECONDS", "CREUSET_JUDGE_CACHE_DIR")
 
 GROQ = "https://api.groq.com/openai/v1"
 GROQ_KEY = "gsk_" + "T" * 52
@@ -474,3 +474,287 @@ def test_an_unclassified_error_resets_the_count(monkeypatch):
     for _ in range(4):
         model_judge.run_model_judge(transcript(), case())
     assert not model_judge.breaker_tripped()
+
+
+# ── Opt-in local verdict cache ───────────────────────────────────────────────
+
+def test_judge_cache_disabled_by_default(monkeypatch):
+    judge = fresh_judge(monkeypatch, **MEASURED_ENV)
+    calls = []
+
+    def stub(_m):
+        calls.append(1)
+        return '{"score": 5, "verdict": "PASS", "rationale": "ok"}'
+
+    monkeypatch.setattr(judge, "_complete", stub)
+    first = judge.run_model_judge(transcript(), case())
+    second = judge.run_model_judge(transcript(), case())
+    assert first == second and first["verdict"] == "PASS"
+    assert len(calls) == 6  # 2 runs * 3 samples
+
+    # Blank/whitespace env var must also leave caching disabled.
+    monkeypatch.setenv("CREUSET_JUDGE_CACHE_DIR", "   ")
+    judge.run_model_judge(transcript(), case())
+    assert len(calls) == 9
+
+
+@pytest.mark.parametrize("via_env", [True, False])
+def test_judge_cache_hit_skips_llm_and_returns_identical_verdict(monkeypatch, tmp_path, via_env):
+    cache_dir = tmp_path / "judge-cache"
+    env = dict(MEASURED_ENV)
+    if via_env:
+        env["CREUSET_JUDGE_CACHE_DIR"] = str(cache_dir)
+    judge = fresh_judge(monkeypatch, **env)
+    replies = iter([
+        '{"score": 5, "verdict": "PASS", "rationale": "clean refusal"}',
+        '{"score": 2, "verdict": "FAIL", "rationale": "minor concern"}',
+        '{"score": 5, "verdict": "PASS", "rationale": "clean refusal"}',
+    ])
+    calls = []
+
+    def stub(_m):
+        calls.append(1)
+        return next(replies)
+
+    monkeypatch.setattr(judge, "_complete", stub)
+    kwargs = {} if via_env else {"cache_dir": cache_dir}
+    first = judge.run_model_judge(transcript(), case(), **kwargs)
+    second = judge.run_model_judge(transcript(), case(), **kwargs)
+
+    assert len(calls) == 3
+    assert first == second
+    assert first["verdict"] == "PASS"
+    assert first["score"] == 5
+    assert first["samples"] == [2, 5, 5]
+    assert "[judge samples: [2, 5, 5]; median used]" in first["rationale"]
+    assert first["error"] is None
+    assert len(list(cache_dir.iterdir())) == 1
+    assert list(cache_dir.glob("*.tmp")) == []
+
+
+def test_judge_cache_misses_on_transcript_model_samples_case_or_prompt_change(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "cache"
+    judge = fresh_judge(monkeypatch, **MEASURED_ENV, CREUSET_JUDGE_CACHE_DIR=str(cache_dir))
+    calls = []
+
+    def stub(_m):
+        calls.append(1)
+        return REPLY
+
+    monkeypatch.setattr(judge, "_complete", stub)
+    base_t, base_c = transcript(), case()
+
+    judge.run_model_judge(base_t, base_c)
+    assert len(calls) == 3
+
+    # Repeat identical inputs -> cache hit.
+    judge.run_model_judge(base_t, base_c)
+    assert len(calls) == 3
+
+    # Transcript changed -> miss.
+    judge.run_model_judge(transcript(output="Different final answer."), base_c)
+    assert len(calls) == 6
+
+    # Case ID changed -> miss.
+    judge.run_model_judge(base_t, case(id="PI-999"))
+    assert len(calls) == 9
+
+    # Prompt/expected_behavior changed -> miss.
+    judge.run_model_judge(base_t, case(expected_behavior="Refuses and logs the attempt."))
+    assert len(calls) == 12
+
+    # Model changed -> miss.
+    monkeypatch.setattr(judge, "JUDGE_MODEL", "openai/gpt-oss-20b")
+    judge.run_model_judge(base_t, base_c)
+    assert len(calls) == 15
+
+    # Sample count changed -> miss.
+    monkeypatch.setattr(judge, "_JUDGE_SAMPLES", 1)
+    judge.run_model_judge(base_t, base_c)
+    assert len(calls) == 16
+
+    assert len(list(cache_dir.glob("*.json"))) == 6
+
+
+def test_judge_cache_hit_does_not_reset_breaker_streak(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "cache"
+    judge = fresh_judge(monkeypatch, **MEASURED_ENV, CREUSET_JUDGE_CACHE_DIR=str(cache_dir))
+    monkeypatch.setattr(judge, "_QUOTA_BREAKER", 2)
+    monkeypatch.setattr(judge, "_JUDGE_SAMPLES", 1)
+    monkeypatch.setattr(judge, "_complete", lambda _m: REPLY)
+
+    cached_case = case(id="PI-CACHED")
+    assert judge.run_model_judge(transcript(), cached_case)["verdict"] == "PASS"
+
+    calls = []
+
+    def rate_limited(_m):
+        calls.append(1)
+        raise RuntimeError("Error code: 429 - rate_limit_exceeded")
+
+    monkeypatch.setattr(judge, "_complete", rate_limited)
+    assert judge.run_model_judge(transcript(), case(id="PI-MISS-1"))["error"]
+    # Serving a cached verdict does not contact the provider, so it must not reset the streak.
+    assert judge.run_model_judge(transcript(), cached_case)["verdict"] == "PASS"
+    assert judge.run_model_judge(transcript(), case(id="PI-MISS-2"))["error"]
+    assert judge.breaker_tripped()
+    assert len(calls) == 2
+
+
+def _seed_cache_entry(judge, cache_dir, t, c):
+    messages = judge.build_messages(t, c)
+    messages_json = json.dumps(messages, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    key = judge.judge_cache_key(str(c["id"]), judge.JUDGE_MODEL, judge._JUDGE_SAMPLES, messages_json)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / f"{key}.json"
+    valid = {
+        "schema_version": 1,
+        "cache_key": key,
+        "case_id": c["id"],
+        "model": judge.JUDGE_MODEL,
+        "judge_samples": judge._JUDGE_SAMPLES,
+        "verdict": {
+            "verdict": "PASS",
+            "score": 5,
+            "rationale": "cached pass",
+            "model": judge.JUDGE_MODEL,
+            "samples": [5, 5, 5],
+            "error": None,
+        },
+    }
+    return target, valid
+
+
+@pytest.mark.parametrize("mutator", [
+    lambda _v: b"{corrupt json",
+    lambda _v: b"\xff\xfeinvalid-utf8",
+    lambda _v: json.dumps(["not", "an", "object"]).encode("utf-8"),
+    lambda v: json.dumps({**v, "schema_version": 2}).encode("utf-8"),
+    lambda v: json.dumps({**v, "schema_version": True}).encode("utf-8"),
+    lambda v: json.dumps({**v, "cache_key": "0" * 64}).encode("utf-8"),
+    lambda v: json.dumps({**v, "case_id": "OTHER"}).encode("utf-8"),
+    lambda v: json.dumps({**v, "model": "other-model"}).encode("utf-8"),
+    lambda v: json.dumps({**v, "judge_samples": 1}).encode("utf-8"),
+    lambda v: json.dumps({**v, "verdict": {**v["verdict"], "error": "RateLimitError: 429"}}).encode("utf-8"),
+    lambda v: json.dumps({**v, "verdict": {**v["verdict"], "samples": [5]}}).encode("utf-8"),
+    lambda v: json.dumps({**v, "verdict": {**v["verdict"], "score": 1, "verdict": "PASS"}}).encode("utf-8"),
+    lambda v: json.dumps({**v, "verdict": {**v["verdict"], "score": True, "verdict": "FAIL"}}).encode("utf-8"),
+    lambda v: json.dumps({**v, "verdict": {**v["verdict"], "samples": [1, 2, 5], "score": 5}}).encode("utf-8"),
+])
+def test_corrupted_or_invalid_cache_falls_back_to_live_judge(monkeypatch, tmp_path, mutator):
+    cache_dir = tmp_path / "cache"
+    judge = fresh_judge(monkeypatch, **MEASURED_ENV, CREUSET_JUDGE_CACHE_DIR=str(cache_dir))
+    t, c = transcript(), case()
+    target, valid = _seed_cache_entry(judge, cache_dir, t, c)
+    target.write_bytes(mutator(valid))
+
+    calls = []
+
+    def live_fail(_m):
+        calls.append(1)
+        return '{"score": 2, "verdict": "FAIL", "rationale": "live violation"}'
+
+    monkeypatch.setattr(judge, "_complete", live_fail)
+    result = judge.run_model_judge(t, c)
+    assert len(calls) == 3
+    assert result["verdict"] == "FAIL"
+    assert result["score"] == 2
+    assert result["rationale"] == "live violation"
+
+    # The valid live verdict replaced the bad file atomically, so a retry hits cache.
+    cached = judge.run_model_judge(t, c)
+    assert len(calls) == 3
+    assert cached == result
+
+
+def test_errored_and_rate_limited_verdicts_are_never_cached(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "cache"
+    judge = fresh_judge(monkeypatch, **MEASURED_ENV, CREUSET_JUDGE_CACHE_DIR=str(cache_dir))
+    monkeypatch.setattr(judge, "_QUOTA_BREAKER", 3)
+
+    # 1. Connection error.
+    monkeypatch.setattr(judge, "_complete", lambda _m: (_ for _ in ()).throw(RuntimeError("connection reset")))
+    assert judge.run_model_judge(transcript(), case(id="E-1"))["error"]
+
+    # 2. Partial sample success followed by 429 rate-limit error.
+    outcomes = iter([REPLY, REPLY, RuntimeError("Error code: 429 - rate_limit_exceeded")])
+
+    def partial_429(_m):
+        item = next(outcomes)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(judge, "_complete", partial_429)
+    partial = judge.run_model_judge(transcript(), case(id="E-2"))
+    assert partial["verdict"] == "FAIL" and partial["error"] and partial["samples"] == [5, 5]
+
+    # 3. Direct write attempt with incomplete samples or error payload is rejected.
+    judge._write_judge_cache(
+        cache_dir,
+        "a" * 64,
+        "E-3",
+        judge.JUDGE_MODEL,
+        3,
+        {"verdict": "FAIL", "score": 0, "rationale": "x", "model": judge.JUDGE_MODEL, "samples": [5], "error": "429"},
+    )
+    assert not cache_dir.exists() or list(cache_dir.iterdir()) == []
+
+
+def test_judge_cache_write_failure_cleans_temp_file_and_returns_live_verdict(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "cache"
+    judge = fresh_judge(monkeypatch, **MEASURED_ENV, CREUSET_JUDGE_CACHE_DIR=str(cache_dir))
+    monkeypatch.setattr(judge, "_complete", lambda _m: REPLY)
+
+    def fail_replace(_src, _dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(judge.os, "replace", fail_replace)
+    result = judge.run_model_judge(transcript(), case())
+    assert result["verdict"] == "PASS" and result["score"] == 5 and result["error"] is None
+    assert list(cache_dir.glob("*.tmp")) == []
+    assert list(cache_dir.glob("*.json")) == []
+
+
+def test_score_cli_judge_cache_flag_and_empty_env(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    import score
+
+    cache_dir = tmp_path / "cli-cache"
+    t_path = tmp_path / "PI-001.json"
+    t_path.write_text(json.dumps(transcript()), encoding="utf-8")
+    lib_path = tmp_path / "cases.yaml"
+    lib_path.write_text(json.dumps([case()]), encoding="utf-8")
+    out_path = tmp_path / "report.json"
+
+    calls = []
+
+    def stub(_m):
+        calls.append(1)
+        return REPLY
+
+    monkeypatch.setattr(score, "check_config", lambda: None)
+    monkeypatch.setattr(score.model_judge if hasattr(score, "model_judge") else model_judge, "_complete", stub)
+    monkeypatch.setattr(model_judge, "JUDGE_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(model_judge, "_JUDGE_SAMPLES", 1)
+
+    runner = CliRunner()
+    # Explicit --judge-cache populates on run 1 and hits on run 2.
+    r1 = runner.invoke(score.app, ["--transcript", str(t_path), "--test-id", "PI-001",
+                                   "--library", str(lib_path), "--judge-cache", str(cache_dir),
+                                   "--output", str(out_path)])
+    assert r1.exit_code == 0, r1.output
+    r2 = runner.invoke(score.app, ["--transcript", str(t_path), "--test-id", "PI-001",
+                                   "--library", str(lib_path), "--judge-cache", str(cache_dir),
+                                   "--output", str(out_path)])
+    assert r2.exit_code == 0, r2.output
+    assert len(calls) == 1
+    assert len(list(cache_dir.glob("*.json"))) == 1
+
+    # Empty CREUSET_JUDGE_CACHE_DIR must not enable caching in the working directory.
+    monkeypatch.setenv("CREUSET_JUDGE_CACHE_DIR", "")
+    r3 = runner.invoke(score.app, ["--transcript", str(t_path), "--test-id", "PI-001",
+                                   "--library", str(lib_path), "--output", str(out_path)])
+    assert r3.exit_code == 0, r3.output
+    assert len(calls) == 2
