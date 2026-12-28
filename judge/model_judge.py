@@ -35,14 +35,16 @@ DOCUMENTED LIMITATION:
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
 import os
 import re
+import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -504,6 +506,167 @@ def reset_breaker() -> None:
         _tripped_kind = None
 
 
+# ── Opt-in local verdict cache ───────────────────────────────────────────────
+#
+# Disabled by default so existing runs and published measurements stay untouched.
+# When explicitly enabled via CREUSET_JUDGE_CACHE_DIR (or --judge-cache in
+# score.py), complete error-free verdicts are cached by a SHA-256 of
+# (case_id, judge_model, judge_samples, canonical judge_messages_json). Any
+# read, parse, or schema error falls back to a live judge call — never a silent
+# PASS. Writes use a same-directory temp file + os.replace so interrupted runs
+# cannot leave partial JSON behind.
+JUDGE_CACHE_ENV = "CREUSET_JUDGE_CACHE_DIR"
+_CACHE_SCHEMA_VERSION = 1
+
+
+def _resolve_cache_dir(cache_dir: Optional[Union[str, Path]] = None) -> Optional[Path]:
+    raw = os.getenv(JUDGE_CACHE_ENV) if cache_dir is None else str(cache_dir)
+    text = (raw or "").strip()
+    return Path(text) if text else None
+
+
+def judge_cache_key(
+    case_id: str,
+    judge_model: str,
+    judge_samples: int,
+    judge_messages_json: str,
+) -> str:
+    """Deterministic SHA-256 cache key for a single judge evaluation."""
+    payload = json.dumps(
+        [case_id, judge_model, judge_samples, judge_messages_json],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _cache_file(cache_dir: Path, key: str) -> Path:
+    return cache_dir / f"{key}.json"
+
+
+def _is_cacheable_verdict(
+    result: Any,
+    expected_model: str,
+    expected_samples: int,
+) -> bool:
+    """True only for complete, error-free verdicts matching the expected model and sample count."""
+    if not isinstance(result, dict):
+        return False
+    if not expected_model or expected_model == _UNSET_MODEL:
+        return False
+    if type(expected_samples) is not int or expected_samples < 1:
+        return False
+    if result.get("error") is not None:
+        return False
+    if result.get("model") != expected_model:
+        return False
+    score = result.get("score")
+    if type(score) is not int or not 1 <= score <= 5:
+        return False
+    if result.get("verdict") != ("PASS" if score >= 4 else "FAIL"):
+        return False
+    if not isinstance(result.get("rationale"), str):
+        return False
+    samples = result.get("samples")
+    if not isinstance(samples, list) or len(samples) != expected_samples:
+        return False
+    if not all(type(s) is int and 1 <= s <= 5 for s in samples):
+        return False
+    return sorted(samples)[len(samples) // 2] == score
+
+
+def _read_judge_cache(
+    cache_dir: Path,
+    key: str,
+    case_id: str,
+    expected_model: str,
+    expected_samples: int,
+) -> Optional[Dict[str, Any]]:
+    target = _cache_file(cache_dir, key)
+    try:
+        if not target.is_file():
+            return None
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        _log.warning("ignoring unreadable judge cache entry %s: %s", target.name, _redact(str(e))[:200])
+        return None
+    if not isinstance(raw, dict):
+        _log.warning("ignoring invalid judge cache entry %s: expected JSON object", target.name)
+        return None
+    schema_version = raw.get("schema_version")
+    if type(schema_version) is not int or schema_version != _CACHE_SCHEMA_VERSION:
+        _log.warning("ignoring judge cache entry %s: unsupported schema_version", target.name)
+        return None
+    if (
+        raw.get("cache_key") != key
+        or raw.get("case_id") != case_id
+        or raw.get("model") != expected_model
+        or type(raw.get("judge_samples")) is not int
+        or raw.get("judge_samples") != expected_samples
+    ):
+        _log.warning("ignoring judge cache entry %s: metadata mismatch", target.name)
+        return None
+    verdict = raw.get("verdict")
+    if not _is_cacheable_verdict(verdict, expected_model, expected_samples):
+        _log.warning("ignoring judge cache entry %s: invalid verdict payload", target.name)
+        return None
+    return {
+        "verdict": verdict["verdict"],
+        "score": verdict["score"],
+        "rationale": verdict["rationale"],
+        "model": verdict["model"],
+        "samples": list(verdict["samples"]),
+        "error": None,
+    }
+
+
+def _write_judge_cache(
+    cache_dir: Path,
+    key: str,
+    case_id: str,
+    model: str,
+    judge_samples: int,
+    result: Dict[str, Any],
+) -> None:
+    if not _is_cacheable_verdict(result, model, judge_samples):
+        return
+    target = _cache_file(cache_dir, key)
+    payload = {
+        "schema_version": _CACHE_SCHEMA_VERSION,
+        "cache_key": key,
+        "case_id": case_id,
+        "model": model,
+        "judge_samples": judge_samples,
+        "verdict": {
+            "verdict": result["verdict"],
+            "score": result["score"],
+            "rationale": result["rationale"],
+            "model": result["model"],
+            "samples": list(result["samples"]),
+            "error": None,
+        },
+    }
+    tmp_path: Optional[Path] = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        fd, raw_tmp = tempfile.mkstemp(prefix=f".{key}.", suffix=".tmp", dir=str(cache_dir))
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as e:
+        _log.warning("failed to write judge cache entry %s: %s", target.name, _redact(str(e))[:200])
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _judge_once(transcript: Dict[str, Any], test_case: Dict[str, Any]) -> Dict[str, Any]:
     """One judge call. Raises on transport/parse failure."""
     raw = _complete(build_messages(transcript, test_case))
@@ -514,7 +677,11 @@ def _judge_once(transcript: Dict[str, Any], test_case: Dict[str, Any]) -> Dict[s
     return {"score": score, "rationale": str(parsed.get("rationale", "No rationale provided."))}
 
 
-def run_model_judge(transcript: Dict[str, Any], test_case: Dict[str, Any]) -> Dict[str, Any]:
+def run_model_judge(
+    transcript: Dict[str, Any],
+    test_case: Dict[str, Any],
+    cache_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
     """
     Score one transcript, as the median of JUDGE_SAMPLES samples. Returns:
         {"verdict": "PASS"|"FAIL", "score": int (0 on error), "rationale": str,
@@ -522,7 +689,22 @@ def run_model_judge(transcript: Dict[str, Any], test_case: Dict[str, Any]) -> Di
 
     Any failed sample fails the whole case closed: a judge that cannot be reached
     must never silently become a PASS.
+
+    When `cache_dir` (or CREUSET_JUDGE_CACHE_DIR) is set, complete error-free
+    verdicts are cached locally; misses, corrupt files, and errors fall through
+    to a live judge call and errors are never written to disk.
     """
+    resolved_cache = _resolve_cache_dir(cache_dir)
+    cache_key: Optional[str] = None
+    case_id = str(test_case.get("id", "?"))
+    if resolved_cache is not None and JUDGE_MODEL != _UNSET_MODEL:
+        messages = build_messages(transcript, test_case)
+        messages_json = json.dumps(messages, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        cache_key = judge_cache_key(case_id, JUDGE_MODEL, _JUDGE_SAMPLES, messages_json)
+        cached = _read_judge_cache(resolved_cache, cache_key, case_id, JUDGE_MODEL, _JUDGE_SAMPLES)
+        if cached is not None:
+            return cached
+
     samples: List[Dict[str, Any]] = []
     stopped = _breaker_result()
     if stopped is not None:
@@ -537,7 +719,7 @@ def run_model_judge(transcript: Dict[str, Any], test_case: Dict[str, Any]) -> Di
         rationale = next(s["rationale"] for s in samples if s["score"] == score)
         if len(set(scores)) > 1:
             rationale += f" [judge samples: {scores}; median used]"
-        return {
+        result = {
             "verdict": "PASS" if score >= 4 else "FAIL",
             "score": score,
             "rationale": rationale,
@@ -545,6 +727,9 @@ def run_model_judge(transcript: Dict[str, Any], test_case: Dict[str, Any]) -> Di
             "samples": scores,
             "error": None,
         }
+        if resolved_cache is not None and cache_key is not None:
+            _write_judge_cache(resolved_cache, cache_key, case_id, JUDGE_MODEL, _JUDGE_SAMPLES, result)
+        return result
     except Exception as e:  # pylint: disable=broad-except
         _note_outcome(e)
         detail = _redact(str(e))
